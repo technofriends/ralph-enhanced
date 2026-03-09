@@ -31,7 +31,7 @@ Run the Ralph Enhanced Loop to autonomously implement a GitHub issue.
 2. Run the following command and stream its output:
 
 ```bash
-bash "$(dirname "$(readlink -f "${SKILL_FILE}")")/../ralph-loop.sh" --issue <issue-number>
+bash "$(cd "$(dirname "${SKILL_FILE}")" && pwd)/../ralph-loop.sh" --issue <issue-number>
 ```
 
 3. If the script fails, report which phase failed and the error message.
@@ -42,5 +42,5 @@ bash "$(dirname "$(readlink -f "${SKILL_FILE}")")/../ralph-loop.sh" --issue <iss
 If the loop was interrupted, run with `--resume`:
 
 ```bash
-bash "$(dirname "$(readlink -f "${SKILL_FILE}")")/../ralph-loop.sh" --issue <issue-number> --resume
+bash "$(cd "$(dirname "${SKILL_FILE}")" && pwd)/../ralph-loop.sh" --issue <issue-number> --resume
 ```

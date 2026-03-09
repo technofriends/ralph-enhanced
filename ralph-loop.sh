@@ -58,6 +58,14 @@ if ! [[ "$ISSUE_NUMBER" =~ ^[0-9]+$ ]]; then
   exit 1
 fi
 
+# --- Dependency Pre-flight Check ---
+for cmd in gh jq claude perl; do
+  if ! command -v "$cmd" &>/dev/null; then
+    echo "Error: required command not found: ${cmd}" >&2
+    exit 1
+  fi
+done
+
 echo "Ralph Enhanced Loop — Issue #${ISSUE_NUMBER}"
 echo "Base branch: ${BASE_BRANCH}"
 echo "Resume: ${RESUME}"
@@ -71,12 +79,17 @@ log_phase() { echo ""; echo "========================================"; echo "  
 # Converts issue title to a short branch-safe slug (max 10 chars)
 generate_slug() {
   local title="$1"
-  echo "$title" \
+  local slug
+  slug="$(echo "$title" \
     | tr '[:upper:]' '[:lower:]' \
     | sed 's/[^a-z0-9 ]//g' \
     | awk '{print $1"-"$2}' \
     | cut -c1-10 \
-    | sed 's/-$//'
+    | sed 's/-$//')"
+  if [[ -z "$slug" ]]; then
+    slug="impl"
+  fi
+  echo "$slug"
 }
 
 # --- Checkpoint ---
@@ -134,11 +147,10 @@ is_phase_complete() {
   fi
   local last
   last="$(load_checkpoint)"
-  # Phase ordering for skip logic
+  # Phase ordering for skip logic (only phases that are actually checkpointed)
   local -a phase_order=(
     "setup"
     "build-task-1"
-    "cr-review-early"
     "cr-fix-early"
     "build-chunks"
     "codex-review"
@@ -176,6 +188,12 @@ render_prompt() {
   for pair in "$@"; do
     local key="${pair%%=*}"
     local value="${pair#*=}"
+    # Validate key to prevent perl injection
+    if ! [[ "$key" =~ ^[A-Z_][A-Z0-9_]*$ ]]; then
+      log_error "Invalid template key: ${key} (must match ^[A-Z_][A-Z0-9_]*$)"
+      rm -f "$tmp_result"
+      return 1
+    fi
     # Write value to temp file, use perl for safe multiline substitution
     local tmp_val
     tmp_val="$(mktemp)"
@@ -194,7 +212,7 @@ render_prompt() {
 }
 
 # Runs claude -p with a rendered prompt template.
-# Writes the rendered prompt to a temp file to handle large content safely.
+# Writes the rendered prompt to a temp file and pipes via stdin to avoid ARG_MAX limits.
 # Usage: run_claude template.md VAR1=value1 VAR2=value2
 run_claude() {
   local template="$1"
@@ -205,7 +223,7 @@ run_claude() {
   render_prompt "$template" "$@" > "$tmp_prompt"
 
   log_info "Running claude -p with prompt: ${template}"
-  claude -p "$(cat "$tmp_prompt")" --permission-mode bypassPermissions
+  cat "$tmp_prompt" | claude -p - --permission-mode bypassPermissions
   local exit_code=$?
   rm -f "$tmp_prompt"
   return $exit_code
@@ -240,14 +258,18 @@ phase_setup() {
   BRANCH_NAME="feature/${ISSUE_NUMBER}-${slug}"
   log_info "Branch: ${BRANCH_NAME}"
 
-  # 4. Create worktree
+  # 4. Create worktree (handle pre-existing branch)
   local worktree_path="${WORKTREES_DIR}/issue-${ISSUE_NUMBER}"
   if [[ -d "$worktree_path" ]]; then
     log_info "Worktree already exists at ${worktree_path}"
   else
     log_info "Creating worktree at ${worktree_path}..."
     mkdir -p "$WORKTREES_DIR"
-    git worktree add "$worktree_path" -b "$BRANCH_NAME" "$BASE_BRANCH"
+    if git show-ref --verify --quiet "refs/heads/$BRANCH_NAME"; then
+      git worktree add "$worktree_path" "$BRANCH_NAME"
+    else
+      git worktree add "$worktree_path" -b "$BRANCH_NAME" "$BASE_BRANCH"
+    fi
   fi
   WORK_DIR="$worktree_path"
   STATE_FILE="${WORK_DIR}/.ralph-state.json"
@@ -269,10 +291,13 @@ $(cat "${WORK_DIR}/${doc_path}")
   local tasks_schema
   tasks_schema="$(cat "${TEMPLATES_DIR}/tasks-schema.json")"
 
-  (cd "$WORK_DIR" && run_claude generate-tasks.md \
+  if ! (cd "$WORK_DIR" && run_claude generate-tasks.md \
     "ISSUE_BODY=${issue_body}" \
     "PLAN_DOCS=${plan_docs_content}" \
-    "TASKS_SCHEMA=${tasks_schema}")
+    "TASKS_SCHEMA=${tasks_schema}"); then
+    log_error "Claude failed during task generation"
+    return 1
+  fi
 
   if [[ ! -f "${WORK_DIR}/tasks.json" ]]; then
     log_error "tasks.json was not created by Claude"
@@ -287,13 +312,13 @@ $(cat "${WORK_DIR}/${doc_path}")
   local review_result
   review_result="$(cd "$WORK_DIR" && run_claude review-tasks.md \
     "ISSUE_BODY=${issue_body}" \
-    "TASKS_JSON=${tasks_json}")"
+    "TASKS_JSON=${tasks_json}")" || true
 
   if [[ "$review_result" != *"TASKS_OK"* ]]; then
     log_info "Tasks were adjusted by review pass"
   fi
 
-  # 8. Update state with task info
+  # 8. Update state with task info (do state update BEFORE checkpoint to avoid inconsistency)
   local task_ids
   task_ids="$(jq '[.tasks[].id]' "${WORK_DIR}/tasks.json")"
 
@@ -317,7 +342,10 @@ build_single_task() {
 
   log_info "Building task ${task_id}..."
 
-  (cd "$WORK_DIR" && run_claude build-task.md "TASK=${task_json}")
+  if ! (cd "$WORK_DIR" && run_claude build-task.md "TASK=${task_json}"); then
+    log_error "Claude failed building task ${task_id}"
+    return 1
+  fi
 
   # Mark task complete in tasks.json
   jq --argjson tid "$task_id" \
@@ -336,7 +364,7 @@ build_single_task() {
   log_info "Task ${task_id} complete"
 }
 
-# Build task 1 + early CR gate
+# Build task 1
 phase_build_task_1() {
   if is_phase_complete "build-task-1"; then
     log_info "Task 1 build already complete, skipping"
@@ -364,6 +392,33 @@ run_codex_review() {
   log_info "Codex review saved to ${output_file}"
 }
 
+# Run CR review + validate findings + commit fixes (DRY helper)
+run_cr_gate() {
+  local label="$1"
+  log_phase "CR REVIEW (${label})"
+  run_cr_review
+
+  local output_file="${WORK_DIR}/.ralph-cr-output.txt"
+  if [[ ! -s "$output_file" ]]; then
+    log_info "CodeRabbit produced no output, skipping fix phase"
+    return 0
+  fi
+
+  local cr_output
+  cr_output="$(cat "$output_file")"
+
+  if ! (cd "$WORK_DIR" && run_claude validate-review.md \
+    "REVIEW_SOURCE=CodeRabbit (${label})" \
+    "REVIEW_OUTPUT=${cr_output}"); then
+    log_error "Claude failed validating CodeRabbit review (${label})"
+    return 1
+  fi
+
+  if ! (cd "$WORK_DIR" && git diff --quiet && git diff --cached --quiet); then
+    (cd "$WORK_DIR" && git add -A && git commit -m "fix: address CodeRabbit review findings (${label})")
+  fi
+}
+
 # Early CR review + fix after task 1
 phase_cr_early() {
   if is_phase_complete "cr-fix-early"; then
@@ -371,24 +426,7 @@ phase_cr_early() {
     return 0
   fi
 
-  log_phase "CODERABBIT REVIEW (early catch)"
-  run_cr_review
-
-  log_phase "CR FIX (early)"
-  local cr_output
-  cr_output="$(cat "${WORK_DIR}/.ralph-cr-output.txt")"
-
-  (cd "$WORK_DIR" && run_claude validate-review.md \
-    "REVIEW_SOURCE=CodeRabbit (early catch after task 1)" \
-    "REVIEW_OUTPUT=${cr_output}")
-
-  # Commit any fixes
-  if (cd "$WORK_DIR" && git diff --quiet && git diff --cached --quiet); then
-    log_info "No fixes needed from early CR review"
-  else
-    (cd "$WORK_DIR" && git add -A && git commit -m "fix: address early CodeRabbit review findings")
-  fi
-
+  run_cr_gate "early catch after task 1"
   save_checkpoint "cr-fix-early"
 }
 
@@ -414,19 +452,7 @@ phase_build_chunks() {
     # CR gate every 3 tasks
     if [[ $tasks_in_chunk -ge 3 ]]; then
       chunk_count=$((chunk_count + 1))
-      log_phase "CR REVIEW (chunk ${chunk_count})"
-      run_cr_review
-
-      local cr_output
-      cr_output="$(cat "${WORK_DIR}/.ralph-cr-output.txt")"
-      (cd "$WORK_DIR" && run_claude validate-review.md \
-        "REVIEW_SOURCE=CodeRabbit (chunk ${chunk_count})" \
-        "REVIEW_OUTPUT=${cr_output}")
-
-      if ! (cd "$WORK_DIR" && git diff --quiet && git diff --cached --quiet); then
-        (cd "$WORK_DIR" && git add -A && git commit -m "fix: address CodeRabbit review findings (chunk ${chunk_count})")
-      fi
-
+      run_cr_gate "chunk ${chunk_count}"
       tasks_in_chunk=0
     fi
   done
@@ -434,18 +460,7 @@ phase_build_chunks() {
   # Final CR pass if there are leftover tasks in an incomplete chunk
   if [[ $tasks_in_chunk -gt 0 ]]; then
     chunk_count=$((chunk_count + 1))
-    log_phase "CR REVIEW (chunk ${chunk_count} — final)"
-    run_cr_review
-
-    local cr_output
-    cr_output="$(cat "${WORK_DIR}/.ralph-cr-output.txt")"
-    (cd "$WORK_DIR" && run_claude validate-review.md \
-      "REVIEW_SOURCE=CodeRabbit (chunk ${chunk_count} — final)" \
-      "REVIEW_OUTPUT=${cr_output}")
-
-    if ! (cd "$WORK_DIR" && git diff --quiet && git diff --cached --quiet); then
-      (cd "$WORK_DIR" && git add -A && git commit -m "fix: address CodeRabbit review findings (chunk ${chunk_count})")
-    fi
+    run_cr_gate "chunk ${chunk_count} — final"
   fi
 
   save_checkpoint "build-chunks"
@@ -471,12 +486,23 @@ phase_codex_fix() {
   fi
 
   log_phase "CODEX FIX"
-  local codex_output
-  codex_output="$(cat "${WORK_DIR}/.ralph-codex-output.txt")"
 
-  (cd "$WORK_DIR" && run_claude validate-review.md \
+  local output_file="${WORK_DIR}/.ralph-codex-output.txt"
+  if [[ ! -s "$output_file" ]]; then
+    log_info "Codex produced no output, skipping fix phase"
+    save_checkpoint "codex-fix"
+    return 0
+  fi
+
+  local codex_output
+  codex_output="$(cat "$output_file")"
+
+  if ! (cd "$WORK_DIR" && run_claude validate-review.md \
     "REVIEW_SOURCE=Codex (full review)" \
-    "REVIEW_OUTPUT=${codex_output}")
+    "REVIEW_OUTPUT=${codex_output}"); then
+    log_error "Claude failed validating Codex review"
+    return 1
+  fi
 
   if ! (cd "$WORK_DIR" && git diff --quiet && git diff --cached --quiet); then
     (cd "$WORK_DIR" && git add -A && git commit -m "fix: address Codex review findings")
@@ -496,7 +522,10 @@ phase_self_review() {
   local full_diff
   full_diff="$(cd "$WORK_DIR" && git diff "${BASE_BRANCH}...HEAD")"
 
-  (cd "$WORK_DIR" && run_claude self-review.md "FULL_DIFF=${full_diff}")
+  if ! (cd "$WORK_DIR" && run_claude self-review.md "FULL_DIFF=${full_diff}"); then
+    log_error "Claude failed during self-review"
+    return 1
+  fi
 
   if ! (cd "$WORK_DIR" && git diff --quiet && git diff --cached --quiet); then
     (cd "$WORK_DIR" && git add -A && git commit -m "refactor: self-review simplification")
@@ -524,7 +553,10 @@ phase_browser_test() {
     return 0
   fi
 
-  (cd "$WORK_DIR" && run_claude browser-test.md "BROWSER_TEST_PLAN=${browser_test_plan}")
+  if ! (cd "$WORK_DIR" && run_claude browser-test.md "BROWSER_TEST_PLAN=${browser_test_plan}"); then
+    log_error "Claude failed during browser testing"
+    return 1
+  fi
 
   if ! (cd "$WORK_DIR" && git diff --quiet && git diff --cached --quiet); then
     (cd "$WORK_DIR" && git add -A && git commit -m "fix: address browser test failures")
@@ -585,13 +617,15 @@ PREOF
 
   log_info "PR created: ${pr_url}"
 
+  # Save checkpoint BEFORE removing worktree (state file lives in worktree)
+  save_checkpoint "ship"
+
   # Cleanup worktree
   local worktree_path
   worktree_path="$(jq -r '.worktree' "$STATE_FILE")"
   log_info "Removing worktree at ${worktree_path}..."
   git worktree remove "$worktree_path" --force 2>/dev/null || true
 
-  save_checkpoint "ship"
   log_info "Done! PR: ${pr_url}"
 }
 
