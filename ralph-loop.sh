@@ -155,3 +155,41 @@ is_phase_complete() {
   done
   [[ $check_idx -le $last_idx ]]
 }
+
+# --- Prompt Template Engine ---
+# Renders a prompt template by substituting {{VAR}} placeholders with values.
+# Usage: render_prompt template.md VAR1=value1 VAR2=value2
+render_prompt() {
+  local template_path="${PROMPTS_DIR}/$1"
+  shift
+
+  if [[ ! -f "$template_path" ]]; then
+    log_error "Prompt template not found: ${template_path}"
+    return 1
+  fi
+
+  local content
+  content="$(cat "$template_path")"
+
+  for pair in "$@"; do
+    local key="${pair%%=*}"
+    local value="${pair#*=}"
+    # Use awk for substitution to handle special chars in value
+    content="$(echo "$content" | awk -v key="{{${key}}}" -v val="$value" '{gsub(key, val)}1')"
+  done
+
+  echo "$content"
+}
+
+# Runs claude -p with a rendered prompt template.
+# Usage: run_claude template.md VAR1=value1 VAR2=value2
+run_claude() {
+  local template="$1"
+  shift
+
+  local prompt
+  prompt="$(render_prompt "$template" "$@")"
+
+  log_info "Running claude -p with prompt: ${template}"
+  claude -p "$prompt" --permission-mode bypassPermissions
+}
