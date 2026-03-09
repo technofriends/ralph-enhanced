@@ -487,3 +487,93 @@ phase_self_review() {
 
   save_checkpoint "self-review"
 }
+
+# --- Phase 7: Browser Testing ---
+phase_browser_test() {
+  if is_phase_complete "browser-test"; then
+    log_info "Browser testing already complete, skipping"
+    return 0
+  fi
+
+  log_phase "BROWSER TESTING"
+
+  # Extract browser test plans from tasks.json
+  local browser_test_plan
+  browser_test_plan="$(jq '[.tasks[] | select(.browserTestPlan != null) | {task_id: .id, description: .description, test: .browserTestPlan}]' "${WORK_DIR}/tasks.json")"
+
+  if [[ "$browser_test_plan" == "[]" ]]; then
+    log_info "No browser test plans defined, skipping"
+    save_checkpoint "browser-test"
+    return 0
+  fi
+
+  (cd "$WORK_DIR" && run_claude browser-test.md "BROWSER_TEST_PLAN=${browser_test_plan}")
+
+  if ! (cd "$WORK_DIR" && git diff --quiet && git diff --cached --quiet); then
+    (cd "$WORK_DIR" && git add -A && git commit -m "fix: address browser test failures")
+  fi
+
+  save_checkpoint "browser-test"
+}
+
+# --- Phase 8: Ship ---
+phase_ship() {
+  if is_phase_complete "ship"; then
+    log_info "Already shipped, skipping"
+    return 0
+  fi
+
+  log_phase "SHIP"
+
+  local branch_name
+  branch_name="$(jq -r '.branch' "$STATE_FILE")"
+
+  # Commit any remaining changes
+  if ! (cd "$WORK_DIR" && git diff --quiet && git diff --cached --quiet); then
+    (cd "$WORK_DIR" && git add -A && git commit -m "chore: final cleanup before PR")
+  fi
+
+  # Push
+  log_info "Pushing ${branch_name} to origin..."
+  (cd "$WORK_DIR" && git push -u origin "$branch_name")
+
+  # Build PR body from review-log.md
+  local pr_body=""
+  if [[ -f "${WORK_DIR}/review-log.md" ]]; then
+    pr_body="$(cat "${WORK_DIR}/review-log.md")"
+  fi
+
+  local issue_title
+  issue_title="$(gh issue view "$ISSUE_NUMBER" --json title -q '.title')"
+
+  # Create PR
+  log_info "Creating pull request..."
+  local pr_url
+  pr_url="$(cd "$WORK_DIR" && gh pr create \
+    --title "${issue_title}" \
+    --body "$(cat <<PREOF
+Closes #${ISSUE_NUMBER}
+
+## Summary
+
+Automated implementation via Ralph Enhanced Loop.
+
+${pr_body}
+
+---
+🤖 Generated with Ralph Enhanced Loop
+PREOF
+)" \
+    --base "$BASE_BRANCH")"
+
+  log_info "PR created: ${pr_url}"
+
+  # Cleanup worktree
+  local worktree_path
+  worktree_path="$(jq -r '.worktree' "$STATE_FILE")"
+  log_info "Removing worktree at ${worktree_path}..."
+  git worktree remove "$worktree_path" --force 2>/dev/null || true
+
+  save_checkpoint "ship"
+  log_info "Done! PR: ${pr_url}"
+}
