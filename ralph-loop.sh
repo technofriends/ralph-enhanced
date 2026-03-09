@@ -289,3 +289,147 @@ $(cat "${WORK_DIR}/${doc_path}")
 
   log_info "Setup complete. Tasks: $(jq '.tasks | length' "${WORK_DIR}/tasks.json")"
 }
+
+# --- Phase 1: Build ---
+
+# Build a single task by ID
+build_single_task() {
+  local task_id="$1"
+  local task_json
+  task_json="$(jq --argjson tid "$task_id" '.tasks[] | select(.id == $tid)' "${WORK_DIR}/tasks.json")"
+
+  log_info "Building task ${task_id}..."
+
+  (cd "$WORK_DIR" && run_claude build-task.md "TASK=${task_json}")
+
+  # Mark task complete in tasks.json
+  jq --argjson tid "$task_id" \
+     '(.tasks[] | select(.id == $tid)).status = "complete"' \
+     "${WORK_DIR}/tasks.json" > "${WORK_DIR}/tasks.json.tmp" \
+     && mv "${WORK_DIR}/tasks.json.tmp" "${WORK_DIR}/tasks.json"
+
+  # Commit changes for this task
+  (cd "$WORK_DIR" && git add -A && git commit -m "feat: implement task ${task_id}")
+
+  # Update checkpoint
+  jq --argjson tid "$task_id" \
+     '(.tasksCompleted += [$tid]) | (.tasksRemaining -= [$tid])' \
+     "$STATE_FILE" > "${STATE_FILE}.tmp" && mv "${STATE_FILE}.tmp" "$STATE_FILE"
+
+  log_info "Task ${task_id} complete"
+}
+
+# Build task 1 + early CR gate
+phase_build_task_1() {
+  if is_phase_complete "build-task-1"; then
+    log_info "Task 1 build already complete, skipping"
+    return 0
+  fi
+
+  log_phase "BUILD TASK 1"
+  build_single_task 1
+  save_checkpoint "build-task-1"
+}
+
+# Run CodeRabbit review
+run_cr_review() {
+  local output_file="${WORK_DIR}/.ralph-cr-output.txt"
+  log_info "Running CodeRabbit review..."
+  (cd "$WORK_DIR" && cr --prompt-only --type uncommitted > "$output_file" 2>&1) || true
+  log_info "CodeRabbit review saved to ${output_file}"
+}
+
+# Run Codex review
+run_codex_review() {
+  local output_file="${WORK_DIR}/.ralph-codex-output.txt"
+  log_info "Running Codex review..."
+  (cd "$WORK_DIR" && codex review --uncommitted > "$output_file" 2>&1) || true
+  log_info "Codex review saved to ${output_file}"
+}
+
+# Early CR review + fix after task 1
+phase_cr_early() {
+  if is_phase_complete "cr-fix-early"; then
+    log_info "Early CR review already complete, skipping"
+    return 0
+  fi
+
+  log_phase "CODERABBIT REVIEW (early catch)"
+  run_cr_review
+
+  log_phase "CR FIX (early)"
+  local cr_output
+  cr_output="$(cat "${WORK_DIR}/.ralph-cr-output.txt")"
+
+  (cd "$WORK_DIR" && run_claude validate-review.md \
+    "REVIEW_SOURCE=CodeRabbit (early catch after task 1)" \
+    "REVIEW_OUTPUT=${cr_output}")
+
+  # Commit any fixes
+  if (cd "$WORK_DIR" && git diff --quiet && git diff --cached --quiet); then
+    log_info "No fixes needed from early CR review"
+  else
+    (cd "$WORK_DIR" && git add -A && git commit -m "fix: address early CodeRabbit review findings")
+  fi
+
+  save_checkpoint "cr-fix-early"
+}
+
+# Build remaining tasks in chunks of 3 with CR gates
+phase_build_chunks() {
+  if is_phase_complete "build-chunks"; then
+    log_info "Chunk builds already complete, skipping"
+    return 0
+  fi
+
+  log_phase "BUILD REMAINING TASKS (chunked)"
+
+  local remaining_ids
+  remaining_ids="$(jq -r '.tasksRemaining[]' "$STATE_FILE")"
+
+  local chunk_count=0
+  local tasks_in_chunk=0
+
+  for task_id in $remaining_ids; do
+    build_single_task "$task_id"
+    tasks_in_chunk=$((tasks_in_chunk + 1))
+
+    # CR gate every 3 tasks
+    if [[ $tasks_in_chunk -ge 3 ]]; then
+      chunk_count=$((chunk_count + 1))
+      log_phase "CR REVIEW (chunk ${chunk_count})"
+      run_cr_review
+
+      local cr_output
+      cr_output="$(cat "${WORK_DIR}/.ralph-cr-output.txt")"
+      (cd "$WORK_DIR" && run_claude validate-review.md \
+        "REVIEW_SOURCE=CodeRabbit (chunk ${chunk_count})" \
+        "REVIEW_OUTPUT=${cr_output}")
+
+      if ! (cd "$WORK_DIR" && git diff --quiet && git diff --cached --quiet); then
+        (cd "$WORK_DIR" && git add -A && git commit -m "fix: address CodeRabbit review findings (chunk ${chunk_count})")
+      fi
+
+      tasks_in_chunk=0
+    fi
+  done
+
+  # Final CR pass if there are leftover tasks in an incomplete chunk
+  if [[ $tasks_in_chunk -gt 0 ]]; then
+    chunk_count=$((chunk_count + 1))
+    log_phase "CR REVIEW (chunk ${chunk_count} — final)"
+    run_cr_review
+
+    local cr_output
+    cr_output="$(cat "${WORK_DIR}/.ralph-cr-output.txt")"
+    (cd "$WORK_DIR" && run_claude validate-review.md \
+      "REVIEW_SOURCE=CodeRabbit (chunk ${chunk_count} — final)" \
+      "REVIEW_OUTPUT=${cr_output}")
+
+    if ! (cd "$WORK_DIR" && git diff --quiet && git diff --cached --quiet); then
+      (cd "$WORK_DIR" && git add -A && git commit -m "fix: address CodeRabbit review findings (chunk ${chunk_count})")
+    fi
+  fi
+
+  save_checkpoint "build-chunks"
+}
