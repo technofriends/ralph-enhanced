@@ -158,6 +158,7 @@ is_phase_complete() {
 
 # --- Prompt Template Engine ---
 # Renders a prompt template by substituting {{VAR}} placeholders with values.
+# Writes values to temp files to handle multiline content safely.
 # Usage: render_prompt template.md VAR1=value1 VAR2=value2
 render_prompt() {
   local template_path="${PROMPTS_DIR}/$1"
@@ -168,30 +169,46 @@ render_prompt() {
     return 1
   fi
 
-  local content
-  content="$(cat "$template_path")"
+  local tmp_result
+  tmp_result="$(mktemp)"
+  cp "$template_path" "$tmp_result"
 
   for pair in "$@"; do
     local key="${pair%%=*}"
     local value="${pair#*=}"
-    # Use awk for substitution to handle special chars in value
-    content="$(echo "$content" | awk -v key="{{${key}}}" -v val="$value" '{gsub(key, val)}1')"
+    # Write value to temp file, use perl for safe multiline substitution
+    local tmp_val
+    tmp_val="$(mktemp)"
+    printf '%s' "$value" > "$tmp_val"
+    perl -i -0pe "
+      open(my \$fh, '<', '${tmp_val}') or die;
+      local \$/; my \$val = <\$fh>; close \$fh;
+      \$val =~ s/\\\\/\\\\\\\\/g; \$val =~ s/\\@/\\\\\\@/g;
+      s/\\{\\{${key}\\}\\}/\$val/g;
+    " "$tmp_result"
+    rm -f "$tmp_val"
   done
 
-  echo "$content"
+  cat "$tmp_result"
+  rm -f "$tmp_result"
 }
 
 # Runs claude -p with a rendered prompt template.
+# Writes the rendered prompt to a temp file to handle large content safely.
 # Usage: run_claude template.md VAR1=value1 VAR2=value2
 run_claude() {
   local template="$1"
   shift
 
-  local prompt
-  prompt="$(render_prompt "$template" "$@")"
+  local tmp_prompt
+  tmp_prompt="$(mktemp)"
+  render_prompt "$template" "$@" > "$tmp_prompt"
 
   log_info "Running claude -p with prompt: ${template}"
-  claude -p "$prompt" --permission-mode bypassPermissions
+  claude -p "$(cat "$tmp_prompt")" --permission-mode bypassPermissions
+  local exit_code=$?
+  rm -f "$tmp_prompt"
+  return $exit_code
 }
 
 # --- Phase 0: Setup ---
@@ -578,9 +595,34 @@ PREOF
   log_info "Done! PR: ${pr_url}"
 }
 
+# --- Resume State Restoration ---
+# When resuming, restore WORK_DIR/STATE_FILE/BRANCH_NAME from existing worktree
+restore_resume_state() {
+  local worktree_path="${WORKTREES_DIR}/issue-${ISSUE_NUMBER}"
+  if [[ -d "$worktree_path" ]]; then
+    WORK_DIR="$worktree_path"
+    STATE_FILE="${WORK_DIR}/.ralph-state.json"
+    if [[ -f "$STATE_FILE" ]]; then
+      BRANCH_NAME="$(jq -r '.branch' "$STATE_FILE")"
+      log_info "Resumed from checkpoint: $(load_checkpoint)"
+    else
+      log_error "Worktree exists but no state file found at ${STATE_FILE}"
+      return 1
+    fi
+  else
+    log_error "Cannot resume: no worktree found at ${worktree_path}"
+    return 1
+  fi
+}
+
 # --- Main Orchestrator ---
 main() {
   log_info "Starting Ralph Enhanced Loop for issue #${ISSUE_NUMBER}"
+
+  # Restore state if resuming
+  if [[ "$RESUME" == true ]]; then
+    restore_resume_state
+  fi
 
   # Phase 0
   phase_setup
