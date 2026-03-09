@@ -433,3 +433,57 @@ phase_build_chunks() {
 
   save_checkpoint "build-chunks"
 }
+
+# --- Phase 4: Codex Review ---
+phase_codex_review() {
+  if is_phase_complete "codex-review"; then
+    log_info "Codex review already complete, skipping"
+    return 0
+  fi
+
+  log_phase "CODEX REVIEW"
+  run_codex_review
+  save_checkpoint "codex-review"
+}
+
+# --- Phase 5: Codex Fix ---
+phase_codex_fix() {
+  if is_phase_complete "codex-fix"; then
+    log_info "Codex fix already complete, skipping"
+    return 0
+  fi
+
+  log_phase "CODEX FIX"
+  local codex_output
+  codex_output="$(cat "${WORK_DIR}/.ralph-codex-output.txt")"
+
+  (cd "$WORK_DIR" && run_claude validate-review.md \
+    "REVIEW_SOURCE=Codex (full review)" \
+    "REVIEW_OUTPUT=${codex_output}")
+
+  if ! (cd "$WORK_DIR" && git diff --quiet && git diff --cached --quiet); then
+    (cd "$WORK_DIR" && git add -A && git commit -m "fix: address Codex review findings")
+  fi
+
+  save_checkpoint "codex-fix"
+}
+
+# --- Phase 6: Self-Review ---
+phase_self_review() {
+  if is_phase_complete "self-review"; then
+    log_info "Self-review already complete, skipping"
+    return 0
+  fi
+
+  log_phase "SELF-REVIEW"
+  local full_diff
+  full_diff="$(cd "$WORK_DIR" && git diff "${BASE_BRANCH}...HEAD")"
+
+  (cd "$WORK_DIR" && run_claude self-review.md "FULL_DIFF=${full_diff}")
+
+  if ! (cd "$WORK_DIR" && git diff --quiet && git diff --cached --quiet); then
+    (cd "$WORK_DIR" && git add -A && git commit -m "refactor: self-review simplification")
+  fi
+
+  save_checkpoint "self-review"
+}
