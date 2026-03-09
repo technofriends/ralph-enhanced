@@ -61,3 +61,97 @@ fi
 echo "Ralph Enhanced Loop — Issue #${ISSUE_NUMBER}"
 echo "Base branch: ${BASE_BRANCH}"
 echo "Resume: ${RESUME}"
+
+# --- Logging ---
+log_info() { echo "[INFO] $*"; }
+log_error() { echo "[ERROR] $*" >&2; }
+log_phase() { echo ""; echo "========================================"; echo "  PHASE: $*"; echo "========================================"; }
+
+# --- Slug Generation ---
+# Converts issue title to a short branch-safe slug (max 10 chars)
+generate_slug() {
+  local title="$1"
+  echo "$title" \
+    | tr '[:upper:]' '[:lower:]' \
+    | sed 's/[^a-z0-9 ]//g' \
+    | awk '{print $1"-"$2}' \
+    | cut -c1-10 \
+    | sed 's/-$//'
+}
+
+# --- Checkpoint ---
+STATE_FILE=""  # Set after worktree is created
+
+save_checkpoint() {
+  local phase="$1"
+  local now
+  now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+  if [[ -z "$STATE_FILE" ]]; then
+    log_error "STATE_FILE not set, cannot save checkpoint"
+    return 1
+  fi
+
+  local tmp
+  tmp=$(mktemp)
+  if [[ -f "$STATE_FILE" ]]; then
+    jq --arg phase "$phase" \
+       --arg now "$now" \
+       '.lastCompletedPhase = $phase | .lastCheckpointAt = $now | .currentPhase = $phase' \
+       "$STATE_FILE" > "$tmp" && mv "$tmp" "$STATE_FILE"
+  else
+    cat > "$STATE_FILE" <<EOSTATE
+{
+  "issue": ${ISSUE_NUMBER},
+  "worktree": "",
+  "branch": "",
+  "currentPhase": "${phase}",
+  "chunkIndex": 0,
+  "tasksCompleted": [],
+  "tasksRemaining": [],
+  "crPassCount": 0,
+  "lastCompletedPhase": "${phase}",
+  "startedAt": "${now}",
+  "lastCheckpointAt": "${now}"
+}
+EOSTATE
+  fi
+  log_info "Checkpoint saved: ${phase}"
+}
+
+load_checkpoint() {
+  if [[ -f "$STATE_FILE" ]]; then
+    jq -r '.lastCompletedPhase' "$STATE_FILE"
+  else
+    echo "none"
+  fi
+}
+
+is_phase_complete() {
+  local phase="$1"
+  if [[ "$RESUME" != true ]]; then
+    return 1
+  fi
+  local last
+  last="$(load_checkpoint)"
+  # Phase ordering for skip logic
+  local -a phase_order=(
+    "setup"
+    "build-task-1"
+    "cr-review-early"
+    "cr-fix-early"
+    "build-chunks"
+    "codex-review"
+    "codex-fix"
+    "self-review"
+    "browser-test"
+    "ship"
+  )
+  local last_idx=-1
+  local check_idx=-1
+  for i in "${!phase_order[@]}"; do
+    if [[ "${phase_order[$i]}" == "$last" ]]; then last_idx=$i; fi
+    if [[ "${phase_order[$i]}" == "$phase" ]]; then check_idx=$i; fi
+  done
+  [[ $check_idx -le $last_idx ]]
+}
