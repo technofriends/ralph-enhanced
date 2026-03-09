@@ -577,3 +577,39 @@ PREOF
   save_checkpoint "ship"
   log_info "Done! PR: ${pr_url}"
 }
+
+# --- Main Orchestrator ---
+main() {
+  log_info "Starting Ralph Enhanced Loop for issue #${ISSUE_NUMBER}"
+
+  # Phase 0
+  phase_setup
+
+  # Phase 1a: Build task 1
+  phase_build_task_1
+
+  # Phase 2a-3a: Early CR gate
+  phase_cr_early
+
+  # Phase 1b-3b: Build remaining chunks with CR gates
+  phase_build_chunks
+
+  # Phase 4: Codex review
+  phase_codex_review
+
+  # Phase 5: Codex fix
+  phase_codex_fix
+
+  # Phase 6: Self-review
+  phase_self_review
+
+  # Phase 7: Browser test
+  phase_browser_test
+
+  # Phase 8: Ship
+  phase_ship
+
+  log_info "Ralph Enhanced Loop complete for issue #${ISSUE_NUMBER}"
+}
+
+main
