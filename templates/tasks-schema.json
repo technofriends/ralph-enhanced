@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "required": ["issue", "title", "repo", "branch", "generatedFrom", "tasks"],
+  "properties": {
+    "issue": { "type": "integer" },
+    "title": { "type": "string" },
+    "repo": { "type": "string" },
+    "branch": { "type": "string" },
+    "generatedFrom": { "type": "array", "items": { "type": "string" } },
+    "tasks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "description", "acceptanceCriteria", "testStrategy", "dependsOn", "browserTestPlan", "status"],
+        "properties": {
+          "id": { "type": "integer" },
+          "description": { "type": "string" },
+          "acceptanceCriteria": { "type": "array", "items": { "type": "string" } },
+          "testStrategy": { "type": "string" },
+          "dependsOn": { "type": "array", "items": { "type": "integer" } },
+          "browserTestPlan": {
+            "oneOf": [
+              { "type": "null" },
+              {
+                "type": "object",
+                "required": ["url", "steps", "expectedOutcome"],
+                "properties": {
+                  "url": { "type": "string" },
+                  "steps": { "type": "array", "items": { "type": "string" } },
+                  "expectedOutcome": { "type": "string" }
+                }
+              }
+            ]
+          },
+          "status": { "type": "string", "enum": ["pending", "complete"] }
+        }
+      }
+    }
+  }
+}

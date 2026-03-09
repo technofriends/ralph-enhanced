@@ -193,3 +193,99 @@ run_claude() {
   log_info "Running claude -p with prompt: ${template}"
   claude -p "$prompt" --permission-mode bypassPermissions
 }
+
+# --- Phase 0: Setup ---
+phase_setup() {
+  if is_phase_complete "setup"; then
+    log_info "Setup already complete, skipping"
+    return 0
+  fi
+
+  log_phase "SETUP"
+
+  # 1. Fetch issue details
+  log_info "Fetching issue #${ISSUE_NUMBER}..."
+  local issue_json
+  issue_json="$(gh issue view "$ISSUE_NUMBER" --json title,body,labels)"
+  local issue_title
+  issue_title="$(echo "$issue_json" | jq -r '.title')"
+  local issue_body
+  issue_body="$(echo "$issue_json" | jq -r '.body')"
+
+  # 2. Extract linked markdown file paths from issue body
+  log_info "Extracting linked document paths..."
+  local doc_paths
+  doc_paths="$(echo "$issue_body" | grep -oE '[a-zA-Z0-9_/.-]+\.md' | sort -u || true)"
+
+  # 3. Generate branch name
+  local slug
+  slug="$(generate_slug "$issue_title")"
+  BRANCH_NAME="feature/${ISSUE_NUMBER}-${slug}"
+  log_info "Branch: ${BRANCH_NAME}"
+
+  # 4. Create worktree
+  local worktree_path="${WORKTREES_DIR}/issue-${ISSUE_NUMBER}"
+  if [[ -d "$worktree_path" ]]; then
+    log_info "Worktree already exists at ${worktree_path}"
+  else
+    log_info "Creating worktree at ${worktree_path}..."
+    mkdir -p "$WORKTREES_DIR"
+    git worktree add "$worktree_path" -b "$BRANCH_NAME" "$BASE_BRANCH"
+  fi
+  WORK_DIR="$worktree_path"
+  STATE_FILE="${WORK_DIR}/.ralph-state.json"
+
+  # 5. Read linked plan/design docs
+  local plan_docs_content=""
+  for doc_path in $doc_paths; do
+    if [[ -f "${WORK_DIR}/${doc_path}" ]]; then
+      log_info "Reading linked doc: ${doc_path}"
+      plan_docs_content+="
+--- ${doc_path} ---
+$(cat "${WORK_DIR}/${doc_path}")
+"
+    fi
+  done
+
+  # 6. Generate tasks.json
+  log_info "Generating tasks.json..."
+  local tasks_schema
+  tasks_schema="$(cat "${TEMPLATES_DIR}/tasks-schema.json")"
+
+  (cd "$WORK_DIR" && run_claude generate-tasks.md \
+    "ISSUE_BODY=${issue_body}" \
+    "PLAN_DOCS=${plan_docs_content}" \
+    "TASKS_SCHEMA=${tasks_schema}")
+
+  if [[ ! -f "${WORK_DIR}/tasks.json" ]]; then
+    log_error "tasks.json was not created by Claude"
+    return 1
+  fi
+
+  # 7. Review tasks.json
+  log_info "Reviewing tasks.json for completeness..."
+  local tasks_json
+  tasks_json="$(cat "${WORK_DIR}/tasks.json")"
+
+  local review_result
+  review_result="$(cd "$WORK_DIR" && run_claude review-tasks.md \
+    "ISSUE_BODY=${issue_body}" \
+    "TASKS_JSON=${tasks_json}")"
+
+  if [[ "$review_result" != *"TASKS_OK"* ]]; then
+    log_info "Tasks were adjusted by review pass"
+  fi
+
+  # 8. Update state with task info
+  local task_ids
+  task_ids="$(jq '[.tasks[].id]' "${WORK_DIR}/tasks.json")"
+
+  save_checkpoint "setup"
+  jq --argjson remaining "$task_ids" \
+     --arg worktree "$worktree_path" \
+     --arg branch "$BRANCH_NAME" \
+     '.tasksRemaining = $remaining | .worktree = $worktree | .branch = $branch' \
+     "$STATE_FILE" > "${STATE_FILE}.tmp" && mv "${STATE_FILE}.tmp" "$STATE_FILE"
+
+  log_info "Setup complete. Tasks: $(jq '.tasks | length' "${WORK_DIR}/tasks.json")"
+}
